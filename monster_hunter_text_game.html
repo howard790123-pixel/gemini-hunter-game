@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>文字狩獵模擬器 (v2.0 - 裝備擴充與新技能)</title>
+    <style>
+        body { font-family: 'Consolas', monospace; background-color: #222; color: #eee; margin: 20px; }
+        #game-output { background-color: #111; border: 2px solid #555; padding: 15px; height: 450px; overflow-y: scroll; margin-bottom: 10px; }
+        .telltale { color: #FFA07A; } 
+        .feedback { color: #90EE90; } 
+        .damage { color: #F08080; } 
+        .stun { color: #ADD8E6; } 
+        .miss { color: #F0E68C; } 
+        .wyvern-flying { color: #00BFFF; }
+        .ui-header { color: #FFFFE0; font-size: 1.2em; border-bottom: 1px solid #444; padding-bottom: 5px; margin-top: 10px; }
+        button { background-color: #4CAF50; color: white; border: none; padding: 10px 15px; text-align: center; text-decoration: none; display: inline-block; font-size: 16px; margin: 4px 2px; cursor: pointer; }
+        button:disabled { background-color: #666; cursor: not-allowed; }
+        #input-text { padding: 8px; margin-right: 5px; }
+    </style>
+</head>
+<body>
+
+    <h1>文字狩獵模擬器：裝備擴充與新技能版 (v2.0)</h1>
+
+    <div id="game-output"></div>
+
+    <div class="status-box">
+        <h2>⚔️ 獵人狀態</h2>
+        <p id="hunter-status">正在載入...</p>
+        <p id="monster-status"></p>
+    </div>
+
+    <div id="controls">
+        <div id="battle-controls" style="display: none;">
+            <p id="weapon-info">請選擇你的行動：</p>
+            <button onclick="handleBattleAction('ATTACK_PRIMARY')" id="btn-attack-primary">普通攻擊</button> 
+            <button onclick="handleBattleAction('DODGE')" id="btn-dodge">躲避 (D) - 耐力 -15</button>
+            <button onclick="handleBattleAction('CHARGE')" id="btn-charge">蓄力 (C) - 耐力 -20</button>
+            <button onclick="handleBattleAction('GUARD_STANCE')" id="btn-guard-stance">防禦姿態 (G) - 減傷</button>
+        </div>
+        
+        <div id="ui-input">
+            <input type="text" id="input-text" placeholder="輸入指令 (如 1, 2, GO, BACK)" onkeypress="if(event.key === 'Enter') executeUICommand()">
+            <button onclick="executeUICommand()">執行指令</button>
+        </div>
+    </div>
+
+    <script>
+        // --- 核心與獵人變數 ---
+        let current_mode = 'VILLAGE'; 
+        let current_quest_id = null;
+        
+        let hunter_hp = 100;
+        let hunter_max_hp = 100;
+        let hunter_stamina = 100;
+        let hunter_attack_modifier = 1; 
+        const hunter_dmg = 15;
+        let turn_count = 1;
+        let game_over = false;
+        let charged_this_turn = false;
+        let gs_is_charging = false; 
+
+        let current_weapon = 'CRUST_HAMMER'; 
+        let current_armor = ['CRUST_HELM']; // 裝備ID陣列
+        let is_guarding = false; 
+
+        // --- 怪物共用與狀態變數 ---
+        let monster_hp = 0;
+        let monster_next_move = ''; 
+        let monster_stun_value = 0; 
+        let monster_stun_duration = 0; 
+        let current_monster_id = null;
+        let MONSTER_MAX_HP = 0;
+        const MONSTER_STUN_THRESHOLD = 100;
+        const STUN_DECAY = 10;
+        let monster_is_down = false; 
+
+        // --- 風翼龍 (WIND_WYVERN) 專屬變數 ---
+        let wind_wings_hp = 80;
+        let wind_wings_broken = false;
+        let wind_wyvern_is_flying = false;
+        let turn_since_state_change = 0;
+        let flight_cooldown = 3; 
+        let ground_cooldown = 4;
+
+        // --- 素材與裝備清單 ---
+        let inventory = {
+            '岩殼碎片': 20, 
+            '岩殼尖刺': 5,
+            '岩殼核心': 1, 
+            '風翼碎片': 10, 
+            '風翼羽': 5, // 足夠製作風翼胸甲
+        };
+
+        const recipes = {
+            'CRUST_GSWORD': { name: '岩殼大劍', type: 'weapon', cost: { '岩殼碎片': 8, '岩殼核心': 1 }, skills: { '鐵壁': 1 }, atk_base: 18 },
+            'CRUST_HAMMER': { name: '岩殼槌', type: 'weapon', cost: { '岩殼碎片': 5 }, skills: {}, atk_base: 15 }, 
+            'WIND_BOW': { name: '風翼弓', type: 'weapon', cost: { '風翼碎片': 5, '風翼羽': 2 }, skills: { '對空': 3 }, atk_base: 15 }, 
+            'CRUST_HELM': { name: '岩殼頭盔', type: 'armor', cost: { '岩殼碎片': 2, '岩殼尖刺': 1 }, skills: { '鐵壁': 2, '體力': 1 }, part: 'HELM' }, // 增加部位追蹤
+            'WIND_MAIL': { name: '風翼胸甲', type: 'armor', cost: { '風翼碎片': 5, '風翼羽': 3 }, skills: { '迴避': 2, '耐力': 1 }, part: 'CHEST' }, // 新增防具
+        };
+
+        const output = document.getElementById('game-output');
+        const hunterStatus = document.getElementById('hunter-status');
+        const monsterStatus = document.getElementById('monster-status');
+        const battleControls = document.getElementById('battle-controls');
+        const uiInput = document.getElementById('ui-input');
+
+        // --- 工具函式 ---
+        function appendOutput(text, className = '') {
+            output.innerHTML += `<p class="${className}">${text}</p>`;
+            output.scrollTop = output.scrollHeight;
+        }
+
+        function calculateSkills() {
+            // 新增迴避與耐力技能
+            let totalSkills = { '體力': 0, '鐵壁': 0, '對空': 0, '迴避': 0, '耐力': 0 }; 
+            
+            // 武器技能計算
+            if (recipes[current_weapon] && recipes[current_weapon].skills) {
+                for (const skill in recipes[current_weapon].skills) {
+                    totalSkills[skill] = (totalSkills[skill] || 0) + recipes[current_weapon].skills[skill];
+                }
+            }
+            // 防具技能計算
+            for (const armorId of current_armor) {
+                if (recipes[armorId] && recipes[armorId].skills) {
+                     for (const skill in recipes[armorId].skills) {
+                        totalSkills[skill] = (totalSkills[skill] || 0) + recipes[armorId].skills[skill];
+                    }
+                }
+            }
+
+            // 技能等級上限設定 (L3)
+            totalSkills['體力'] = Math.min(3, totalSkills['體力']); 
+            totalSkills['鐵壁'] = Math.min(3, totalSkills['鐵壁']); 
+            totalSkills['對空'] = Math.min(3, totalSkills['對空']); 
+            totalSkills['迴避'] = Math.min(3, totalSkills['迴避']); 
+            totalSkills['耐力'] = Math.min(3, totalSkills['耐力']); 
+
+            return totalSkills;
+        }
+        
+        function getWeaponBaseATK() {
+            return recipes[current_weapon]?.atk_base || hunter_dmg;
+        }
+
+        function updateBattleControls() {
+            const isGS = current_weapon === 'CRUST_GSWORD';
+            
+            document.getElementById('weapon-info').textContent = `請選擇你的行動 (武器: ${recipes[current_weapon].name})`;
+
+            const primaryButton = document.getElementById('btn-attack-primary');
+            const chargeButton = document.getElementById('btn-charge');
+            
+            if (isGS) {
+                primaryButton.textContent = '強力橫掃/蓄力斬 (SW/CS)';
+                chargeButton.textContent = '開始蓄力 (CS) - 耐力 -40';
+            } else {
+                primaryButton.textContent = '震盪連擊 (ST) - 高暈眩';
+                chargeButton.textContent = '蓄力 (C) - 下一擊 x 2.0';
+            }
+        }
+        
+        function updateStatus() {
+            const skills = calculateSkills();
+            const health_bonus = skills['體力'] * 10;
+            hunter_max_hp = 100 + health_bonus;
+            hunter_hp = Math.min(hunter_hp, hunter_max_hp);
+
+            let skillSummary = '';
+            for (const skill in skills) {
+                if (skills[skill] > 0) {
+                     skillSummary += ` | ${skill} L${skills[skill]}`;
+                }
+            }
+            
+            let chargeStatus = hunter_attack_modifier === 3.0 ? `<span style="color: gold;"> (蓄力 $3.0\times$!)</span>` : 
+                                hunter_attack_modifier === 2.0 ? `<span style="color: gold;"> (蓄力 $2.0\times$)</span>` : '';
+            
+            hunterStatus.innerHTML = `HP: <span class="damage">${hunter_hp}</span>/${hunter_max_hp} | 耐力: ${hunter_stamina}/100${skillSummary} | 攻擊加成: ${chargeStatus}`;
+            
+            if (current_mode === 'BATTLE') {
+                let monsterName = current_monster_id === 'CRUST_ROCK' ? '岩殼獸' : '風翼龍';
+                let flyingStatus = (current_monster_id === 'WIND_WYVERN' && wind_wyvern_is_flying) ? `<span class="wyvern-flying">[空中]</span>` : '[地面]';
+                
+                let stunStatusText = '';
+                if (monster_stun_duration > 0) {
+                    stunStatusText = `<span class="stun">[暈眩中: ${monster_stun_duration} 回合]</span>`;
+                } else if (monster_is_down) {
+                    stunStatusText = `<span class="stun">[倒地中]</span>`; 
+                } else {
+                    stunStatusText = `暈眩累積: ${monster_stun_value}/${MONSTER_STUN_THRESHOLD}`;
+                }
+                
+                monsterStatus.innerHTML = `**${monsterName}** ${flyingStatus} - HP: <span class="damage">${monster_hp}</span>/${MONSTER_MAX_HP} | ${stunStatusText}`;
+                monsterStatus.style.display = 'block';
+            } else {
+                monsterStatus.style.display = 'none';
+            }
+        }
+        
+        // --- 命中率核心 (基礎命中率 75%) ---
+        function calculateHitChance(action) {
+            let base_chance = 0.75; 
+            let penalty = 0;
+
+            if (monster_stun_duration > 0 || monster_is_down) {
+                return 1.0; 
+            } else if (current_monster_id === 'WIND_WYVERN' && wind_wyvern_is_flying) {
+                penalty += 0.15; 
+                if (wind_wings_broken) {
+                    penalty -= 0.05; 
+                }
+            }
+
+            if (current_weapon === 'CRUST_GSWORD' && hunter_attack_modifier === 3.0) {
+                penalty += 0.05; 
+            }
+            
+            let final_chance = base_chance - penalty;
+            return Math.min(1.0, Math.max(0.0, final_chance));
+        }
+
+        // --- 戰鬥回合邏輯 ---
+
+        function startBattleTurn() {
+            if (game_over) return;
+            
+            is_guarding = false; 
+            monster_is_down = false; 
+
+            if (!charged_this_turn && hunter_attack_modifier !== 3.0) {
+                 hunter_attack_modifier = 1.0;
+            }
+            charged_this_turn = false;
+
+            if (gs_is_charging) {
+                hunter_attack_modifier = 3.0; 
+                gs_is_charging = false;
+                appendOutput(">> ⚡️ 大劍蓄力完成！下一擊為 [3.0x 傷害] 蓄力斬！", "feedback");
+            }
+
+            if (monster_stun_duration > 0) {
+                monster_stun_duration--;
+                monster_is_down = true; 
+                appendOutput(`\n--- 回合 ${turn_count} 狩獵紀錄 ---`);
+                appendOutput(`>> 🤯 怪物仍在倒地/暈眩中，無法行動！剩餘回合：${monster_stun_duration}`, "stun");
+                
+                if (monster_stun_duration === 0) {
+                    appendOutput(`>> 💨 怪物從暈眩中清醒！`, "stun");
+                }
+            } else {
+                if (monster_stun_value > 0) {
+                    monster_stun_value = Math.max(0, monster_stun_value - STUN_DECAY);
+                }
+            }
+            
+            monster_next_move = getMonsterAction();
+            appendOutput(`\n--- 回合 ${turn_count} 狩獵紀錄 ---`, "telltale");
+            
+            updateStatus();
+        }
+
+        function checkStun(stunAccumulated) {
+            monster_stun_value += stunAccumulated;
+
+            if (monster_stun_value >= MONSTER_STUN_THRESHOLD) {
+                monster_stun_duration = 2; 
+                monster_stun_value = 0; 
+                appendOutput("💥 **震盪警報！** 你的攻擊震暈了怪物！(持續 2 回合)", "stun");
+                return true;
+            }
+            return false;
+        }
+
+        function handleBattleAction(action) {
+            if (game_over || (monster_stun_duration > 0 && action !== 'DODGE')) return; 
+
+            const skills = calculateSkills();
+            const ironWallLevel = skills['鐵壁'] || 0; 
+            const antiAirLevel = skills['對空'] || 0; 
+
+            let damage_dealt = 0;
+            let stun_accumulated = 0;
+            let attack_message = '';
+            let is_attack_action = false;
+            let stamina_cost = 0;
+            let final_damage_multiplier = 1.0; 
+            
+            let guard_stamina_cost = 20 - (ironWallLevel * 5); 
+
+            if (action === 'DODGE') { stamina_cost = 15; }
+            else if (action === 'CHARGE' && current_weapon !== 'CRUST_GSWORD') { stamina_cost = 20; }
+            else if (action === 'CHARGE' && current_weapon === 'CRUST_GSWORD') { stamina_cost = 40; final_damage_multiplier = 1.5; } 
+            else if (action === 'GUARD_STANCE') { stamina_cost = guard_stamina_cost; }
+            
+            hunter_stamina = Math.max(0, hunter_stamina - stamina_cost);
+
+
+            let monster_hit = true;
+            if (action === 'ATTACK_PRIMARY') {
+                is_attack_action = true;
+                let hit_chance = calculateHitChance(action);
+                
+                if (Math.random() > hit_chance) {
+                    monster_hit = false;
+                    appendOutput(`>> ❌ 你的攻擊未命中目標！ (命中率: ${(hit_chance * 100).toFixed(0)}%)`, "miss");
+                }
+                
+                if (monster_hit) {
+                    
+                    if (hunter_attack_modifier === 3.0) { 
+                        final_damage_multiplier = 1.0; 
+                        damage_dealt = getWeaponBaseATK() * hunter_attack_modifier;
+                        stun_accumulated = 5; 
+                        attack_message = `✨ 三段蓄力斬`;
+                        hunter_attack_modifier = 1.0; 
+                    } else if (hunter_attack_modifier === 2.0) { 
+                        damage_dealt = getWeaponBaseATK() * hunter_attack_modifier;
+                        stun_accumulated = 15 * hunter_attack_modifier;
+                        attack_message = `強襲釋放`;
+                        hunter_attack_modifier = 1.0; 
+                    } else if (current_weapon === 'CRUST_GSWORD') { 
+                        damage_dealt = getWeaponBaseATK() * 1.5;
+                        stun_accumulated = 5;
+                        attack_message = `強力橫掃`;
+                    } else { 
+                        damage_dealt = getWeaponBaseATK() * 1.0;
+                        stun_accumulated = 15;
+                        attack_message = `震盪連擊`;
+                    }
+                    
+                    damage_dealt = Math.round(damage_dealt);
+
+                    if (current_monster_id === 'WIND_WYVERN' && wind_wyvern_is_flying && antiAirLevel > 0) {
+                        let antiAirBonus = antiAirLevel * 0.1;
+                        damage_dealt = Math.round(damage_dealt * (1 + antiAirBonus));
+                        attack_message += ` (對空加成 +${(antiAirBonus*100).toFixed(0)}%)`;
+                    }
+                    
+                    monster_hp -= damage_dealt;
+                    appendOutput(`> 💥 ${attack_message} 對怪物造成 <span class="damage">${damage_dealt}</span> 點傷害！`, "feedback");
+                    checkStun(stun_accumulated);
+                }
+
+            } else if (action === 'DODGE') {
+                const evasionLevel = skills['迴避'] || 0;
+                // 迴避技能效果：L1=+5%, L2=+10%
+                const dodge_chance = 0.5 + (evasionLevel * 0.05); 
+                
+                const dodge_success = Math.random() < dodge_chance;
+                if (dodge_success) { monster_hit = false; appendOutput(">> 💨 成功側身翻滾！", "feedback"); } 
+                else { appendOutput(">> ❌ 翻滾慢了一步！", "damage"); }
+                
+            } else if (action === 'CHARGE') {
+                if (current_weapon === 'CRUST_GSWORD') {
+                    gs_is_charging = true;
+                    charged_this_turn = true; 
+                    monster_hit = false;
+                    appendOutput(">> ⚠️ **大劍蓄力！** 本回合無法閃躲/防禦，受到傷害 $1.5\times$！", "damage");
+                } else {
+                    hunter_attack_modifier = 2.0;
+                    charged_this_turn = true;
+                    monster_hit = false; 
+                    appendOutput(">> ⚔️ 力量凝聚！(下一擊傷害 x2.0)", "feedback");
+                }
+            } else if (action === 'GUARD_STANCE') {
+                is_guarding = true; 
+                monster_hit = false; 
+                appendOutput(`>> 🛡️ 架起防禦姿態！耐力 -${guard_stamina_cost}。`, "feedback");
+            }
+
+
+            if (monster_stun_duration === 0) { 
+                
+                if (monster_next_move !== 'TakeOff' && monster_next_move !== 'Landing') {
+                    
+                    let damage_taken = 25; 
+                    let stamina_drain = 0;
+
+                    let monster_attack_hit = !(action === 'DODGE' && !monster_hit); 
+
+                    if (monster_attack_hit) {
+                        
+                        damage_taken *= final_damage_multiplier; 
+
+                        if (is_guarding) {
+                            let total_reduction = 0.5 + (ironWallLevel * 0.05);
+                            damage_taken = Math.ceil(damage_taken * (1 - total_reduction)); 
+                            appendOutput(`>> 🛡️ 防禦姿態生效！鐵壁 L${ironWallLevel} 額外減傷，實際只受到 ${damage_taken} 點 HP 傷害。`, "feedback");
+                        }
+                        
+                        hunter_hp = Math.max(0, hunter_hp - Math.round(damage_taken));
+                        hunter_stamina = Math.max(0, hunter_stamina - stamina_drain);
+
+                        let attack_desc = final_damage_multiplier > 1.0 ? `⚠️ 大劍蓄力懲罰！受到 ${Math.round(damage_taken)} HP 傷害。` : `🤕 怪物攻擊命中！你損失了 ${Math.round(damage_taken)} 點 HP。`;
+                        appendOutput(`>> ${attack_desc}`, "damage");
+
+                    } 
+                }
+            }
+
+
+            // 耐力技能效果：L1=+5, L2=+10
+            const staminaLevel = skills['耐力'] || 0;
+            const stamina_regen = 10 + (staminaLevel * 5); 
+
+            hunter_stamina = Math.min(100, hunter_stamina + stamina_regen); 
+            
+            turn_count++;
+            checkGameOver();
+            if (!game_over) startBattleTurn();
+        }
+        
+        function getMonsterAction() {
+            if (current_monster_id === 'WIND_WYVERN') {
+                turn_since_state_change++;
+
+                if (wind_wyvern_is_flying) {
+                    if (turn_since_state_change >= ground_cooldown && Math.random() < 0.3) { return 'Landing'; } 
+                    return 'WindBlade'; 
+                } else { 
+                    if (turn_since_state_change >= flight_cooldown && Math.random() < 0.4) { return 'TakeOff'; } 
+                    return Math.random() < 0.6 ? 'WindClaw' : 'BasicAttack';
+                }
+            }
+            return Math.random() < 0.5 ? 'Charge' : 'TailWhip';
+        }
+
+        function setWyvernState(newState) {
+            if (newState === 'Flying') {
+                wind_wyvern_is_flying = true;
+                ground_cooldown = Math.floor(Math.random() * 2) + 4; 
+                appendOutput("**[狀態變化]** 風翼龍展翅高飛，進入空中狀態！", "wyvern-flying");
+            } else { 
+                wind_wyvern_is_flying = false;
+                flight_cooldown = Math.floor(Math.random() * 1) + 3; 
+                appendOutput("**[狀態變化]** 風翼龍降落地面，準備下一波攻擊！", "wyvern-flying");
+            }
+            turn_since_state_change = 0; 
+        }
+
+        function startGame(monsterId) {
+            current_monster_id = monsterId;
+            turn_count = 1;
+            game_over = false;
+            
+            updateStatus(); 
+            
+            hunter_hp = hunter_max_hp; 
+            hunter_stamina = 100;
+            monster_stun_value = 0;
+            monster_stun_duration = 0;
+            gs_is_charging = false; 
+            monster_is_down = false; 
+            
+            if (monsterId === 'CRUST_ROCK') { MONSTER_MAX_HP = 300; } 
+            else if (monsterId === 'WIND_WYVERN') { MONSTER_MAX_HP = 250; wind_wyvern_is_flying = true; turn_since_state_change = 0;} 
+            monster_hp = MONSTER_MAX_HP;
+
+            navigateTo('BATTLE');
+        }
+
+        function checkGameOver() {
+            if (hunter_hp <= 0) {
+                hunter_hp = 0;
+                appendOutput("\n*** 💀 狩獵失敗。 ***", "damage");
+                appendOutput("自動返回村莊。");
+                navigateTo('VILLAGE');
+            } else if (monster_hp <= 0) {
+                monster_hp = 0;
+                let reward = current_monster_id === 'CRUST_ROCK' ? '岩殼碎片' : '風翼碎片';
+                appendOutput(`\n*** 🎉 成功討伐！獲得 5x ${reward}。 ***`, "feedback");
+                inventory[reward] = (inventory[reward] || 0) + 5;
+                
+                // 額外獎勵：風翼龍討伐有機會獲得羽毛
+                if (current_monster_id === 'WIND_WYVERN' && Math.random() < 0.5) {
+                    inventory['風翼羽'] = (inventory['風翼羽'] || 0) + 2;
+                    appendOutput(">> 額外獲得 2x 風翼羽。", "feedback");
+                }
+                
+                navigateTo('VILLAGE');
+            }
+            updateStatus();
+        }
+
+        // --- 介面流程管理 ---
+
+        function showVillageMenu() { appendOutput("*** [獵人營地] ***", "ui-header"); appendOutput("1. 🏛️ 任務公會 | 2. 🛠️ 鍛造鋪"); }
+        function showQuestMenu() { appendOutput("*** [任務公會] ***", "ui-header"); appendOutput("1. 岩殼獸 (CRUST_ROCK) | 2. 風翼龍 (WIND_WYVERN) | BACK"); }
+        function showPrepareMenu() { appendOutput(`*** [準備討伐 ${current_quest_id}] ***`, "ui-header"); appendOutput("✅ GO | 🏠 BACK"); }
+        
+        function showCraftingMenu() {
+            appendOutput("*** [鍛造鋪] ***", "ui-header"); 
+            appendOutput(`你的素材：岩殼碎片 x${inventory['岩殼碎片']} | 岩殼核心 x${inventory['岩殼核心']} | 風翼碎片 x${inventory['風翼碎片']} | 風翼羽 x${inventory['風翼羽']}`);
+            appendOutput("--- 可製作清單 ---");
+            appendOutput("ID: 1 - 🔨 岩殼槌 | ID: 2 - 🛡️ 岩殼頭盔 (頭) (需要 2x 碎片, 1x 尖刺)");
+            appendOutput("ID: 3 - 🏹 風翼弓 | ID: 4 - ⚔️ 岩殼大劍 (需要 8x 碎片, 1x 核心)");
+            appendOutput("ID: 5 - 🧥 風翼胸甲 (胸) (需要 5x 風翼碎片, 3x 風翼羽)"); // 新增選項
+            appendOutput("[輸入裝備編號 (如 5) 製作，或 BACK]");
+        }
+
+        function craftItem(recipeId) {
+            const recipe = recipes[recipeId];
+            if (!recipe) return;
+
+            let canCraft = true;
+            for (const item in recipe.cost) {
+                if ((inventory[item] || 0) < recipe.cost[item]) {
+                    canCraft = false;
+                    appendOutput(`❌ 素材不足！缺少 ${recipe.cost[item] - (inventory[item] || 0)}x ${item}。`, 'damage');
+                    break;
+                }
+            }
+
+            if (canCraft) {
+                for (const item in recipe.cost) {
+                    inventory[item] -= recipe.cost[item];
+                }
+
+                if (recipe.type === 'weapon') {
+                    current_weapon = recipeId;
+                    appendOutput(`✅ 製作成功！已裝備 **${recipe.name}** 作為你的主武器。`, 'feedback');
+                } else if (recipe.type === 'armor') {
+                    // 檢查是否已裝備同一部位的防具並替換
+                    const equippedIndex = current_armor.findIndex(id => recipes[id]?.part === recipe.part);
+
+                    if (equippedIndex !== -1) {
+                        current_armor.splice(equippedIndex, 1); // 移除舊防具
+                        appendOutput(`>> 💡 已移除舊的 ${recipes[current_armor[equippedIndex]]?.name || '防具'}。`);
+                    }
+                    
+                    current_armor.push(recipeId); // 裝備新防具
+                    
+                    appendOutput(`✅ 製作成功！已裝備 **${recipe.name}**。`, 'feedback');
+                }
+                updateStatus();
+                showCraftingMenu(); 
+            }
+        }
+        
+        function navigateTo(mode) {
+            current_mode = mode;
+            output.innerHTML = '';
+            
+            if (mode === 'VILLAGE') {
+                battleControls.style.display = 'none';
+                uiInput.style.display = 'block';
+                showVillageMenu();
+            } else if (mode === 'QUEST_SELECT') {
+                showQuestMenu();
+            } else if (mode === 'CRAFTING') {
+                showCraftingMenu();
+            } else if (mode === 'PREPARE') {
+                showPrepareMenu();
+            } else if (mode === 'BATTLE') {
+                uiInput.style.display = 'none';
+                battleControls.style.display = 'block';
+                updateBattleControls(); 
+                startBattleTurn();
+            }
+            updateStatus();
+        }
+
+        function executeUICommand() {
+            const input = document.getElementById('input-text').value.toUpperCase().trim();
+            document.getElementById('input-text').value = '';
+
+            if (current_mode === 'VILLAGE') {
+                if (input === '1' || input === 'QUEST') navigateTo('QUEST_SELECT');
+                else if (input === '2' || input === 'CRAFT') navigateTo('CRAFTING');
+                else appendOutput(`錯誤指令: ${input}`);
+            } else if (current_mode === 'QUEST_SELECT') {
+                if (input === '1') { current_quest_id = 'CRUST_ROCK'; navigateTo('PREPARE'); }
+                else if (input === '2') { current_quest_id = 'WIND_WYVERN'; navigateTo('PREPARE'); }
+                else if (input === 'BACK' || input === 'B') navigateTo('VILLAGE');
+                else appendOutput(`錯誤指令: ${input}`);
+            } else if (current_mode === 'PREPARE') {
+                if (input === 'GO' || input === 'G') startGame(current_quest_id);
+                else if (input === 'BACK' || input === 'B') navigateTo('QUEST_SELECT');
+                else appendOutput(`錯誤指令: ${input}`);
+            } else if (current_mode === 'CRAFTING') {
+                const recipeMap = {
+                    '1': 'CRUST_HAMMER', '2': 'CRUST_HELM', '3': 'WIND_BOW', 
+                    '4': 'CRUST_GSWORD', '5': 'WIND_MAIL' // 新增選項 5
+                };
+                const recipeId = recipeMap[input];
+
+                if (recipeId) {
+                    craftItem(recipeId);
+                } else if (input === 'BACK' || input === 'B') {
+                    navigateTo('VILLAGE');
+                } else {
+                    appendOutput(`錯誤指令: ${input}。請輸入有效的 ID 或 BACK。`);
+                }
+            } 
+        }
+
+        function initializeGame() {
+            navigateTo('VILLAGE');
+        }
+
+        initializeGame();
+    </script>
+
+</body>
+</html>
